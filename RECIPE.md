@@ -38,6 +38,8 @@ When an agent reports OSC 7501 `progress` (0 to 100) while working or blocked, i
 - Loop: `cx.spawn` runs `poll()`, `cx.notify()`, `cx.sleep(1000)` forever. The shipped 30 s `cx.timer` stays for the "since" times.
 - Layout: a clone of `main` (`herdr-app do layout.clone '{"name":"main","as":"main-tree"}'`) with the `agents` block's `content.mod` set to `agents-tree`.
 
+- Background tasks: one working row per task under its agent, found by `TASKS` (run by `loadTasks()` every poll, no cache, no nesting). Claude Code: its Bash shells (`zsh -c "source <shell-snapshot> ... eval '<command>'"`, direct children of `claude`) running 5s or more, so a long foreground command shows too. Antigravity (`agy`, which sends no records): direct children whose stdin is a pty of their own (its MCP servers use pipes). A task row vanishes when its process ends.
+
 ## Watch out
 
 - `hc ls --json` leaves out `records` and `foreground`; only `hc get <terminal> --json` and the mod's `terminals()` have them. Don't poll `hc` from the mod.
@@ -45,6 +47,7 @@ When an agent reports OSC 7501 `progress` (0 to 100) while working or blocked, i
 - `records` is flat. The parent is only in Claude Code's `meta.json`, which is undocumented. If Claude Code changes that file or the `~/.claude/sessions/<pid>.json` layout, rows still show but all of them sit directly under the terminal.
 - The session lookup needs `foreground.pid` to be the `claude` process itself. A wrapper script in front of `claude` breaks nesting the same way.
 - Meta is read once per new agent id, not refreshed.
+- Herdr loads the mod from `~/.config/herdr-app/mods/agents-tree/`, not from this repo. After editing, copy `main.js` there; the app reloads it within seconds.
 - Edit the clone, not the shipped `agents` mod: Herdr moves edited shipped files aside on the next start.
 
 ## Done when

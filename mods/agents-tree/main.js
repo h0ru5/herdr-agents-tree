@@ -73,11 +73,29 @@ function duration(ms) {
 // A subagent waiting on its own subagent drops out of records; meta.json keeps it as a waiting row.
 const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | cut -d'"' -f4); [ -n "$sid" ] && grep -H . ~/.claude/projects/*/"$sid"/subagents/agent-*.meta.json`;
 
+// Background tasks, one "pid<TAB>command" line per task, for the agent process $1.
+// agy: direct children whose stdin is a pty of their own (its MCP servers sit on pipes).
+// Claude Code: direct children that are its Bash shells (zsh -c "source <shell-snapshot> ... eval '<command>'"), running 5s or more
+// so quick commands don't flicker. A long foreground command counts as a task too.
+const TASKS = String.raw`for p in $(pgrep -P $1); do
+  if grep -aq shell-snapshots /proc/$p/cmdline; then
+    [ "$(ps -o etimes= -p $p)" -ge 5 ] || continue
+    c=$(tr '\n\0' '  ' < /proc/$p/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")
+  else
+    l=$(readlink /proc/$p/fd/0)
+    case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$1/fd/0)" ] || continue;; *) continue;; esac
+    c=$(tr '\0' ' ' < /proc/$p/cmdline)
+  fi
+  printf '%s\t%s\n' $p "$c"
+done`;
+
 // The agent's icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
+
+const isAgy = (t) => (t.foreground?.name ?? t.foreground?.argv?.[0] ?? "").split("/").pop() === "agy";
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -104,8 +122,16 @@ export default class Agents extends View {
   async poll() {
     const recs = new Map();
     for (const t of terminals()) {
+      const tasks = await this.loadTasks(t);
+      if (isAgy(t)) {
+        if (tasks.length) recs.set(t.address, tasks);
+        continue;
+      }
       const ids = Object.keys(t.records ?? {});
-      if (!ids.length) continue;
+      if (!ids.length) {
+        if (tasks.length) recs.set(t.address, tasks);
+        continue;
+      }
       if (ids.some((id) => !(id in this.meta))) await this.loadMeta(t.address, t.foreground?.pid, ids);
       const rows = new Map();
       // Live records, plus every ancestor that is waiting on one of them.
@@ -118,9 +144,23 @@ export default class Agents extends View {
         rows.set(id, { address: `${t.address}#${id}`, name: r?.title || m?.desc || id, status: r ? r.state : "idle", rec: true, parent });
       };
       for (const id of ids) add(id, t.records[id]);
-      recs.set(t.address, [...rows.values()]);
+      recs.set(t.address, [...rows.values(), ...tasks]);
     }
     this.recs = recs;
+  }
+
+  async loadTasks(t) {
+    const name = (t.foreground?.name ?? t.foreground?.argv?.[0] ?? "").split("/").pop();
+    if (!t.foreground?.pid || (name !== "agy" && name !== "claude")) return [];
+    const on = t.address.includes("/") ? t.address.split("/")[0] : null;
+    const r = await exec("sh", ["-c", TASKS, "sh", String(t.foreground.pid)], { on }).catch(() => null);
+    return [...(r?.stdout ?? "").matchAll(/^(\d+)\t(.*)$/gm)].map((m) => ({
+      address: `${t.address}#task-${m[1]}`,
+      name: m[2].trim().split(/\s+/).map((w) => (w.startsWith("/") ? w.split("/").pop() : w)).join(" "),
+      status: "working",
+      rec: true,
+      parent: t.address,
+    }));
   }
 
   async loadMeta(addr, pid, ids) {
