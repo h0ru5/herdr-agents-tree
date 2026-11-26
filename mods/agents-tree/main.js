@@ -73,24 +73,29 @@ function duration(ms) {
 // A subagent waiting on its own subagent drops out of records; meta.json keeps it as a waiting row.
 const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | cut -d'"' -f4); [ -n "$sid" ] && grep -H . ~/.claude/projects/*/"$sid"/subagents/agent-*.meta.json`;
 
-// Background tasks, one "pid<TAB>command" line per task, for the agent process $1 named $2. How each agent runs commands:
+// Background tasks, one "pid<TAB>command" line per task, for the terminal process $1. If that is a fish wrapper (Herdr's new-terminal
+// menu starts agents as `fish -ic "command <agent>"`), the agent is its child. How each agent runs commands:
 // claude: direct children that are its Bash shells (zsh -c "source <shell-snapshot> ... eval '<command>'").
-// agy: direct children whose stdin is a pty of their own (its MCP servers sit on pipes).
+// agy: children or grandchildren (a task runs under a helper `agy` process) whose stdin is a pty of their own (its MCP servers sit on pipes).
 // pi: the command itself is a direct child.
-// opencode: the command is a child of its opencode-pty helper, which hangs off `opencode serve`.
+// opencode: the command is a child of an opencode-pty helper. The helpers hang off a shared `opencode serve` service, not off the
+// agent, so tasks are matched to the agent by working directory.
 // Only commands running 5s or more count, so quick ones don't flicker (a long foreground command shows too).
 const TASKS = String.raw`emit() {
   [ "$(ps -o etimes= -p $1)" -ge 5 ] || return
   printf '%s\t%s\n' $1 "$(tr '\n\0' '  ' < /proc/$1/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")"
 }
-case "$2" in
-  claude) for p in $(pgrep -P $1); do grep -aq shell-snapshots /proc/$p/cmdline && emit $p; done;;
-  pi) for p in $(pgrep -P $1); do emit $p; done;;
-  opencode) for s in $(pgrep -P $1); do for h in $(pgrep -P $s); do
-    grep -aq opencode-pty /proc/$h/cmdline && for p in $(pgrep -P $h); do emit $p; done; done; done;;
-  agy) for p in $(pgrep -P $1); do
+a=$1
+[ "$(cat /proc/$a/comm)" = fish ] && { c=$(pgrep -P $a | head -1); [ -n "$c" ] && a=$c; }
+case "$(cat /proc/$a/comm)" in
+  claude) for p in $(pgrep -P $a); do grep -aq shell-snapshots /proc/$p/cmdline && emit $p; done;;
+  pi) for p in $(pgrep -P $a); do emit $p; done;;
+  opencode) cwd=$(readlink /proc/$a/cwd)
+    for h in $(pgrep -f 'opencode-pty daemon'); do for p in $(pgrep -P $h); do
+      [ "$(readlink /proc/$p/cwd)" = "$cwd" ] && emit $p; done; done;;
+  agy) for p in $(pgrep -P $a) $(pgrep -P $a | xargs -r -n1 pgrep -P); do
     l=$(readlink /proc/$p/fd/0)
-    case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$1/fd/0)" ] && emit $p;; esac
+    case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$a/fd/0)" ] && emit $p;; esac
   done;;
 esac; true`;
 
@@ -99,8 +104,6 @@ function icon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
-
-const isAgy = (t) => (t.foreground?.name ?? t.foreground?.argv?.[0] ?? "").split("/").pop() === "agy";
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -128,10 +131,6 @@ export default class Agents extends View {
     const recs = new Map();
     for (const t of terminals()) {
       const tasks = await this.loadTasks(t);
-      if (isAgy(t)) {
-        if (tasks.length) recs.set(t.address, tasks);
-        continue;
-      }
       const ids = Object.keys(t.records ?? {});
       if (!ids.length) {
         if (tasks.length) recs.set(t.address, tasks);
@@ -155,10 +154,11 @@ export default class Agents extends View {
   }
 
   async loadTasks(t) {
-    const name = (t.foreground?.name ?? t.foreground?.argv?.[0] ?? "").split("/").pop();
-    if (!t.foreground?.pid || !["claude", "agy", "pi", "opencode"].includes(name)) return [];
+    const f = t.foreground;
+    const names = [f?.name, ...(f?.argv ?? [])].map((w) => String(w ?? "").split("/").pop());
+    if (!f?.pid || !names.some((n) => ["claude", "agy", "pi", "opencode"].includes(n))) return [];
     const on = t.address.includes("/") ? t.address.split("/")[0] : null;
-    const r = await exec("sh", ["-c", TASKS, "sh", String(t.foreground.pid), name], { on }).catch(() => null);
+    const r = await exec("sh", ["-c", TASKS, "sh", String(f.pid)], { on }).catch(() => null);
     return [...(r?.stdout ?? "").matchAll(/^(\d+)\t(.*)$/gm)].map((m) => ({
       address: `${t.address}#task-${m[1]}`,
       name: m[2].trim().split(/\s+/).map((w) => (w.startsWith("/") ? w.split("/").pop() : w)).join(" "),
