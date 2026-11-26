@@ -38,7 +38,11 @@ When an agent reports OSC 7501 `progress` (0 to 100) while working or blocked, i
 - Loop: `cx.spawn` runs `poll()`, `cx.notify()`, `cx.sleep(1000)` forever. The shipped 30 s `cx.timer` stays for the "since" times.
 - Layout: a clone of `main` (`herdr-app do layout.clone '{"name":"main","as":"main-tree"}'`) with the `agents` block's `content.mod` set to `agents-tree`.
 
-- Background tasks: one working row per task under its agent, found by `TASKS` (run by `loadTasks()` every poll, no cache, no nesting). Claude Code: its Bash shells (`zsh -c "source <shell-snapshot> ... eval '<command>'"`, direct children of `claude`) running 5s or more, so a long foreground command shows too. Antigravity (`agy`, which sends no records): direct children whose stdin is a pty of their own (its MCP servers use pipes). A task row vanishes when its process ends.
+- Background tasks: one working row per task under its agent, found by `TASKS` (run by `loadTasks()` every poll, no cache, no nesting) for `claude`, `agy`, `pi` and `opencode`. Only commands running 5s or more count, so a long foreground command shows too. A row vanishes when its process ends. How each agent runs commands, found by looking at the process tree:
+  - Claude Code: direct children that are its Bash shells (`zsh -c "source <shell-snapshot> ... eval '<command>'"`).
+  - Antigravity (`agy`, no records): direct children whose stdin is a pty of their own (its MCP servers use pipes).
+  - pi: the command is a direct child.
+  - opencode: the command is a child of its `opencode-pty` helper, which hangs off `opencode serve`.
 
 ## Watch out
 

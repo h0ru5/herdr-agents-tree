@@ -73,21 +73,26 @@ function duration(ms) {
 // A subagent waiting on its own subagent drops out of records; meta.json keeps it as a waiting row.
 const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | cut -d'"' -f4); [ -n "$sid" ] && grep -H . ~/.claude/projects/*/"$sid"/subagents/agent-*.meta.json`;
 
-// Background tasks, one "pid<TAB>command" line per task, for the agent process $1.
+// Background tasks, one "pid<TAB>command" line per task, for the agent process $1 named $2. How each agent runs commands:
+// claude: direct children that are its Bash shells (zsh -c "source <shell-snapshot> ... eval '<command>'").
 // agy: direct children whose stdin is a pty of their own (its MCP servers sit on pipes).
-// Claude Code: direct children that are its Bash shells (zsh -c "source <shell-snapshot> ... eval '<command>'"), running 5s or more
-// so quick commands don't flicker. A long foreground command counts as a task too.
-const TASKS = String.raw`for p in $(pgrep -P $1); do
-  if grep -aq shell-snapshots /proc/$p/cmdline; then
-    [ "$(ps -o etimes= -p $p)" -ge 5 ] || continue
-    c=$(tr '\n\0' '  ' < /proc/$p/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")
-  else
+// pi: the command itself is a direct child.
+// opencode: the command is a child of its opencode-pty helper, which hangs off `opencode serve`.
+// Only commands running 5s or more count, so quick ones don't flicker (a long foreground command shows too).
+const TASKS = String.raw`emit() {
+  [ "$(ps -o etimes= -p $1)" -ge 5 ] || return
+  printf '%s\t%s\n' $1 "$(tr '\n\0' '  ' < /proc/$1/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")"
+}
+case "$2" in
+  claude) for p in $(pgrep -P $1); do grep -aq shell-snapshots /proc/$p/cmdline && emit $p; done;;
+  pi) for p in $(pgrep -P $1); do emit $p; done;;
+  opencode) for s in $(pgrep -P $1); do for h in $(pgrep -P $s); do
+    grep -aq opencode-pty /proc/$h/cmdline && for p in $(pgrep -P $h); do emit $p; done; done; done;;
+  agy) for p in $(pgrep -P $1); do
     l=$(readlink /proc/$p/fd/0)
-    case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$1/fd/0)" ] || continue;; *) continue;; esac
-    c=$(tr '\0' ' ' < /proc/$p/cmdline)
-  fi
-  printf '%s\t%s\n' $p "$c"
-done`;
+    case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$1/fd/0)" ] && emit $p;; esac
+  done;;
+esac; true`;
 
 // The agent's icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
@@ -151,9 +156,9 @@ export default class Agents extends View {
 
   async loadTasks(t) {
     const name = (t.foreground?.name ?? t.foreground?.argv?.[0] ?? "").split("/").pop();
-    if (!t.foreground?.pid || (name !== "agy" && name !== "claude")) return [];
+    if (!t.foreground?.pid || !["claude", "agy", "pi", "opencode"].includes(name)) return [];
     const on = t.address.includes("/") ? t.address.split("/")[0] : null;
-    const r = await exec("sh", ["-c", TASKS, "sh", String(t.foreground.pid)], { on }).catch(() => null);
+    const r = await exec("sh", ["-c", TASKS, "sh", String(t.foreground.pid), name], { on }).catch(() => null);
     return [...(r?.stdout ?? "").matchAll(/^(\d+)\t(.*)$/gm)].map((m) => ({
       address: `${t.address}#task-${m[1]}`,
       name: m[2].trim().split(/\s+/).map((w) => (w.startsWith("/") ? w.split("/").pop() : w)).join(" "),
